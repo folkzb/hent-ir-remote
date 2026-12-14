@@ -1,6 +1,6 @@
 <resources>
   <string name="lab_name">Hent IR Lab</string>
-  <string name="lab_hint">Aponte o celular para o ar. Envie um sinal, espere e registre a reação. Teste Ligar com o ar desligado e Desligar se ele ligar. Pule Desligar se Ligar não fizer nada.</string>
+  <string name="lab_hint">A busca testa Ligar/Alternar nas frequências compatíveis, com pausa após cada envio. Comece com o ar desligado. Se reagir, toque em Reagiu — parar e depois Repetir último sinal. Sair desta tela pausa a busca. Os testes manuais de Desligar continuam disponíveis.</string>
   <string name="lab_send">Enviar este sinal</string>
   <string name="lab_none">Sem reação</string>
   <string name="lab_beep">Só apitou ou piscou</string>
@@ -23,4 +23,17 @@
   <string name="lab_batch">Lote %1$s</string>
   <string name="lab_choose_batch">Escolher lote</string>
   <string name="lab_next_power">Pular para próximo Ligar ou Alternar</string>
+  <string name="lab_scan_start">Iniciar / continuar busca automática</string>
+  <string name="lab_scan_pause">Pausar busca</string>
+  <string name="lab_scan_reacted">Reagiu — parar</string>
+  <string name="lab_scan_repeat">Repetir último sinal</string>
+  <string name="lab_scan_reset">Reiniciar busca deste lote</string>
+  <string name="lab_scan_progress">Buscando · %1$d/%2$d enviados</string>
+  <string name="lab_scan_ready">Busca pausada · %1$d/%2$d enviados</string>
+  <string name="lab_scan_finished">Busca do lote concluída. Escolha outro lote ou reinicie.</string>
+  <string name="lab_no_frequencies">O celular não informou frequências compatíveis para a busca.</string>
+  <string name="lab_frequency_choice">Frequência para envio manual</string>
+  <string name="lab_interval">%1$d segundos para observar após cada sinal</string>
+  <string name="lab_interval_choice">Intervalo para observar</string>
+  <string name="lab_candidate">Candidato salvo: %1$s. Repita para confirmar; copie os resultados para compartilhar.</string>
 </resources>

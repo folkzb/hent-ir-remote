@@ -8,6 +8,9 @@ import android.content.SharedPreferences;
 import android.hardware.ConsumerIrManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.WindowManager;
 import android.util.Base64;
 import android.util.Base64InputStream;
 import android.view.View;
@@ -35,12 +38,52 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-public final class LabActivity extends Activity {
+public class LabActivity extends Activity {
     private record Trial(String id, String family, String action, IrSignal signal) {}
     private final List<Trial> trials = new ArrayList<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
-    private ConsumerIrManager ir;
+    interface Transport {
+        boolean available();
+        boolean supports(int hz);
+        void transmit(int hz, int[] pattern);
+    }
+    protected Transport createTransport() {
+        ConsumerIrManager manager;
+        ConsumerIrManager.CarrierFrequencyRange[] ranges;
+        boolean available;
+        try {
+            manager = getSystemService(ConsumerIrManager.class);
+            available = manager != null && manager.hasIrEmitter();
+            ranges = available ? manager.getCarrierFrequencies() : null;
+        } catch (RuntimeException ignored) {
+            manager = null; ranges = null; available = false;
+        }
+        final ConsumerIrManager device = manager;
+        final ConsumerIrManager.CarrierFrequencyRange[] supported = ranges;
+        final boolean found = available;
+        return new Transport() {
+            public boolean available() { return found; }
+            public boolean supports(int hz) {
+                if (!found || supported == null) return false;
+                for (var range : supported)
+                    if (hz >= range.getMinFrequency() && hz <= range.getMaxFrequency()) return true;
+                return false;
+            }
+            public void transmit(int hz, int[] pattern) { device.transmit(hz, pattern); }
+        };
+    }
+    private Transport transport;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable advance = this::sendNext;
+    private List<SweepPlan.Step> plan = new ArrayList<>();
+    private List<Integer> frequencyOptions = new ArrayList<>();
+    private Spinner frequencies, interval;
+    private Button start, pause, reacted, repeat, reset;
+    private TextView sweepStatus;
+    private boolean scanning;
+    private int cursor, lastIndex = -1, lastHz, activeHz;
+    private final List<String> recent = new ArrayList<>();
     private TextView status, position, title, detail, outcome;
     private Button prev, next, nextPower, send, no, beep, changed, copy;
     private Spinner batches;
@@ -53,10 +96,7 @@ public final class LabActivity extends Activity {
         super.onCreate(saved);
         prefs = getSharedPreferences("lab", MODE_PRIVATE);
 
-        try {
-            ConsumerIrManager manager = getSystemService(ConsumerIrManager.class);
-            if (manager != null && manager.hasIrEmitter()) ir = manager;
-        } catch (RuntimeException ignored) { ir = null; }
+        transport = createTransport();
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout panel = new LinearLayout(this);
@@ -73,7 +113,7 @@ public final class LabActivity extends Activity {
             scroll.requestApplyInsets();
         }
         line(panel, getString(R.string.lab_name), 28);
-        status = line(panel, getString(ir != null ? R.string.ir_ok : R.string.ir_not_ok), 15);
+        status = line(panel, getString(transport.available() ? R.string.ir_ok : R.string.ir_not_ok), 15);
         line(panel, getString(R.string.lab_hint), 16);
         batches = new Spinner(this);
         String[] batchLabels = new String[BATCHES.length];
@@ -87,7 +127,36 @@ public final class LabActivity extends Activity {
         position = line(panel, "", 14);
         title = line(panel, "", 24);
         detail = line(panel, "", 17);
-        send = button(panel, R.string.lab_send, this::transmit);
+        frequencies = new Spinner(this);
+        frequencies.setContentDescription(getString(R.string.lab_frequency_choice));
+        panel.addView(frequencies);
+        frequencies.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int item, long id) {
+                if (item >= 0 && item < frequencyOptions.size()) {
+                    activeHz = frequencyOptions.get(item);
+                    refreshDetails();
+                }
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        sweepStatus = line(panel, "", 15);
+        interval = new Spinner(this);
+        ArrayAdapter<String> delays = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+            new String[]{getString(R.string.lab_interval, 3), getString(R.string.lab_interval, 5),
+                         getString(R.string.lab_interval, 8)});
+        delays.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        interval.setAdapter(delays);
+        interval.setSelection(1);
+        interval.setContentDescription(getString(R.string.lab_interval_choice));
+        panel.addView(interval);
+        start = button(panel, R.string.lab_scan_start, this::startScan);
+        pause = button(panel, R.string.lab_scan_pause, this::stopScan);
+        reacted = button(panel, R.string.lab_scan_reacted, this::markReaction);
+        repeat = button(panel, R.string.lab_scan_repeat, this::repeatLast);
+        reset = button(panel, R.string.lab_scan_reset, () -> {
+            cursor = 0; saveCursor(); refresh();
+        });
+        send = button(panel, R.string.lab_send, () -> transmit(index, activeHz, false));
         outcome = line(panel, "", 15);
         no = button(panel, R.string.lab_none, () -> result("none"));
         beep = button(panel, R.string.lab_beep, () -> result("beep"));
@@ -106,13 +175,14 @@ public final class LabActivity extends Activity {
         batches.setSelection(selected);
         batches.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int item, long id) {
-                if (!busy && !BATCHES[item].equals(batch)) selectBatch(item);
+                if (!busy && !scanning && !BATCHES[item].equals(batch)) selectBatch(item);
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
     }
 
     private void selectBatch(int item) {
+        stopScan();
         batch = BATCHES[item];
         prefs.edit().putInt("batch", item).apply();
         trials.clear();
@@ -120,6 +190,19 @@ public final class LabActivity extends Activity {
         try { loadBatch(); } catch (IOException | JSONException | IllegalArgumentException e) { trials.clear(); }
         String key = batch.equals("A") ? "index" : "index_" + batch;
         index = Math.max(0, Math.min(trials.size() - 1, prefs.getInt(key, 0)));
+        List<SweepPlan.Source> sources = new ArrayList<>();
+        for (int i = 0; i < trials.size(); i++) {
+            Trial t = trials.get(i);
+            sources.add(new SweepPlan.Source(i, t.id(), t.action(), t.signal().frequencyHz));
+        }
+        plan = SweepPlan.build(sources, transport::supports);
+        cursor = Math.max(0, Math.min(plan.size(), prefs.getInt("sweep_next_" + batch, 0)));
+        lastIndex = -1;
+        String lastId = prefs.getString("last_id_" + batch, "");
+        for (int i = 0; i < trials.size(); i++)
+            if (trials.get(i).id().equals(lastId)) lastIndex = i;
+        lastHz = prefs.getInt("last_hz_" + batch, 0);
+        chooseFrequency(lastIndex == index ? lastHz : 0);
         showSavedResult();
         refresh();
     }
@@ -152,25 +235,97 @@ public final class LabActivity extends Activity {
         }
     }
 
+    private void chooseFrequency(int preferred) {
+        if (trials.isEmpty()) return;
+        frequencyOptions = SweepPlan.frequencies(trials.get(index).signal().frequencyHz, transport::supports);
+        List<String> labels = new ArrayList<>();
+        for (int hz : frequencyOptions) labels.add(hz + " Hz");
+        ArrayAdapter<String> options = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
+        options.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        frequencies.setAdapter(options);
+        int item = Math.max(0, frequencyOptions.indexOf(preferred));
+        activeHz = frequencyOptions.isEmpty() ? 0 : frequencyOptions.get(item);
+        if (!frequencyOptions.isEmpty()) frequencies.setSelection(item);
+    }
+
     private void refresh() {
         boolean available = !trials.isEmpty();
-        batches.setEnabled(!busy);
-        nextPower.setEnabled(!busy && nextPowerIndex() < trials.size());
-        send.setEnabled(available && ir != null && !busy);
-        prev.setEnabled(!busy && index > 0);
-        next.setEnabled(!busy && index + 1 < trials.size());
-        no.setEnabled(sent && !busy); beep.setEnabled(sent && !busy); changed.setEnabled(sent && !busy);
-        copy.setEnabled(available && !busy);
+        boolean idle = !busy && !scanning;
+        batches.setEnabled(idle); frequencies.setEnabled(idle); interval.setEnabled(idle);
+        start.setEnabled(idle && cursor < plan.size());
+        pause.setEnabled(scanning);
+        reacted.setEnabled(scanning || lastIndex >= 0);
+        repeat.setEnabled(idle && lastIndex >= 0);
+        reset.setEnabled(idle && !plan.isEmpty() && cursor > 0);
+        nextPower.setEnabled(idle && nextPowerIndex() < trials.size());
+        send.setEnabled(available && transport.available() && activeHz > 0 && idle);
+        prev.setEnabled(idle && index > 0);
+        next.setEnabled(idle && index + 1 < trials.size());
+        no.setEnabled(sent && idle); beep.setEnabled(sent && idle); changed.setEnabled(sent && idle);
+        copy.setEnabled(available && idle);
         if (!available) { title.setText(R.string.lab_bad_batch); position.setText(""); detail.setText(""); return; }
-        Trial t = trials.get(index);
         position.setText(getString(R.string.lab_position, batch, index + 1, trials.size()));
-        title.setText(t.id() + " · " + t.family());
-        int action = switch (t.action()) {
+        title.setText(trials.get(index).id() + " · " + trials.get(index).family());
+        refreshDetails();
+        sweepStatus.setText(plan.isEmpty() ? getString(R.string.lab_no_frequencies)
+            : getString(scanning ? R.string.lab_scan_progress : R.string.lab_scan_ready,
+                        cursor, plan.size()));
+        if (scanning) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    private void refreshDetails() {
+        if (trials.isEmpty()) return;
+        int action = switch (trials.get(index).action()) {
             case "ON" -> R.string.lab_on;
             case "OFF" -> R.string.lab_off;
             default -> R.string.lab_toggle;
         };
-        detail.setText(getString(R.string.lab_details, getString(action), t.signal().frequencyHz));
+        detail.setText(getString(R.string.lab_details, getString(action), activeHz));
+    }
+
+    private void saveCursor() {
+        if (batch != null) prefs.edit().putInt("sweep_next_" + batch, cursor).apply();
+    }
+
+    private void startScan() {
+        if (busy || scanning || cursor >= plan.size()) return;
+        scanning = true;
+        sent = false;
+        sendNext();
+    }
+
+    private void sendNext() {
+        if (!scanning || busy || isFinishing() || isDestroyed()) return;
+        if (cursor >= plan.size()) {
+            stopScan();
+            outcome.setText(R.string.lab_scan_finished);
+            return;
+        }
+        SweepPlan.Step step = plan.get(cursor);
+        transmit(step.index(), step.hz(), true);
+    }
+
+    private void stopScan() {
+        scanning = false;
+        handler.removeCallbacks(advance);
+        if (pause != null) refresh();
+    }
+
+    private void markReaction() {
+        stopScan();
+        // The in-flight transmission becomes the candidate before it starts.
+        // Pausing cannot truncate a ConsumerIrManager.transmit already in progress.
+        if (lastIndex < 0) return;
+        String key = trials.get(lastIndex).id() + "@" + lastHz;
+        prefs.edit().putString("reaction_" + key, trials.get(lastIndex).family()).apply();
+        outcome.setText(getString(R.string.lab_candidate, key));
+        refresh();
+    }
+
+    private void repeatLast() {
+        if (busy || scanning || lastIndex < 0) return;
+        transmit(lastIndex, lastHz, false);
     }
 
     private int nextPowerIndex() {
@@ -180,10 +335,11 @@ public final class LabActivity extends Activity {
     }
 
     private void move(int delta) {
-        if (busy || index + delta < 0 || index + delta >= trials.size()) return;
+        if (busy || scanning || index + delta < 0 || index + delta >= trials.size()) return;
         index += delta;
         sent = false;
         prefs.edit().putInt(batch.equals("A") ? "index" : "index_" + batch, index).apply();
+        chooseFrequency(0);
         showSavedResult();
         refresh();
     }
@@ -201,40 +357,62 @@ public final class LabActivity extends Activity {
         };
     }
 
-    private void transmit() {
-        if (busy || ir == null || trials.isEmpty()) return;
+    private void transmit(int target, int hz, boolean automatic) {
+        if (busy || !transport.available() || target < 0 || target >= trials.size()) return;
+        if (!transport.supports(hz)) {
+            stopScan(); outcome.setText(R.string.lab_frequency); return;
+        }
+        index = target;
         Trial t = trials.get(index);
+        activeHz = hz;
+        chooseFrequency(hz);
+        lastIndex = index; lastHz = hz;
         sent = false; busy = true;
+        prefs.edit().putInt(batch.equals("A") ? "index" : "index_" + batch, index)
+            .putString("last_id_" + batch, t.id()).putInt("last_hz_" + batch, hz).apply();
         status.setText(R.string.lab_sending);
         outcome.setText("");
         refresh();
         worker.execute(() -> {
-            int message = R.string.lab_sent;
-            try {
-                ConsumerIrManager.CarrierFrequencyRange[] ranges = ir.getCarrierFrequencies();
-                boolean supported = ranges == null;
-                if (ranges != null)
-                    for (ConsumerIrManager.CarrierFrequencyRange range : ranges)
-                        if (t.signal().frequencyHz >= range.getMinFrequency()
-                            && t.signal().frequencyHz <= range.getMaxFrequency()) supported = true;
-                if (supported) ir.transmit(t.signal().frequencyHz, t.signal().patternUs());
-                else message = R.string.lab_frequency;
-            } catch (RuntimeException e) { message = R.string.lab_error; }
-            final int result = message;
+            boolean success;
+            try { transport.transmit(hz, t.signal().patternUs()); success = true; }
+            catch (RuntimeException e) { success = false; }
+            final boolean ok = success;
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 busy = false;
-                sent = result == R.string.lab_sent;
-                status.setText(R.string.ir_ok);
-                outcome.setText(result);
+                sent = ok;
+                status.setText(ok ? R.string.ir_ok : R.string.ir_not_ok);
+                if (ok) {
+                    String event = t.id() + " @ " + hz + " Hz";
+                    recent.add(event);
+                    while (recent.size() > 5) recent.remove(0);
+                    StringBuilder history = new StringBuilder();
+                    for (String item : recent) history.append(item).append('\n');
+                    prefs.edit().putString("recent", history.toString()).apply();
+                    if (automatic) { cursor++; saveCursor(); }
+                    if (prefs.contains("reaction_" + t.id() + "@" + hz))
+                        outcome.setText(getString(R.string.lab_candidate, event));
+                    else outcome.setText(R.string.lab_sent);
+                } else {
+                    stopScan(); outcome.setText(R.string.lab_error);
+                    lastIndex = -1;
+                    prefs.edit().remove("last_id_" + batch).apply();
+                }
                 refresh();
+                if (automatic && scanning) {
+                    // Observation time starts after transmit returns.
+                    int seconds = new int[]{3, 5, 8}[interval.getSelectedItemPosition()];
+                    handler.postDelayed(advance, seconds * 1000L);
+                }
             });
         });
     }
 
     private void result(String value) {
-        if (!sent || busy) return;
-        prefs.edit().putString(trials.get(index).id(), value).apply();
+        if (!sent || busy || scanning) return;
+        prefs.edit().putString(trials.get(index).id(), value)
+            .putString("result_" + trials.get(index).id() + "@" + activeHz, value).apply();
         outcome.setText(resultLabel(value));
         sent = false;
         refresh();
@@ -250,6 +428,18 @@ public final class LabActivity extends Activity {
                 count++;
             }
         }
+        report.append("Sweep ").append(cursor).append('/').append(plan.size()).append('\n');
+        for (var entry : prefs.getAll().entrySet()) {
+            if (entry.getKey().startsWith("reaction_") || entry.getKey().startsWith("result_")) {
+                report.append(entry.getKey()).append(" · ").append(entry.getValue()).append('\n');
+                count++;
+            }
+        }
+        String history = prefs.getString("recent", "");
+        if (!history.isEmpty()) {
+            report.append("Recent transmissions (not confirmed):\n").append(history).append('\n');
+            count++;
+        }
         if (count == 0) { Toast.makeText(this, R.string.lab_empty, Toast.LENGTH_SHORT).show(); return; }
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         if (clipboard != null) {
@@ -258,7 +448,8 @@ public final class LabActivity extends Activity {
         }
     }
 
-    @Override protected void onDestroy() { worker.shutdown(); super.onDestroy(); }
+    @Override protected void onPause() { stopScan(); super.onPause(); }
+    @Override protected void onDestroy() { stopScan(); worker.shutdown(); super.onDestroy(); }
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
 
     private TextView line(LinearLayout parent, String text, int size) {

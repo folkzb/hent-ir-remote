@@ -24,7 +24,7 @@ android {
         lab {
             initWith debug
             applicationIdSuffix '.lab'
-            versionNameSuffix '-lab.2'
+            versionNameSuffix '-lab.3'
         }
         release {
             minifyEnabled false
@@ -43,7 +43,7 @@ android {
 }
 androidComponents {
     onVariants(selector().withBuildType('lab')) { variant ->
-        variant.outputs.each { it.versionCode.set(6) }
+        variant.outputs.each { it.versionCode.set(7) }
     }
 }
 dependencies { testImplementation 'junit:junit:4.13.2' }

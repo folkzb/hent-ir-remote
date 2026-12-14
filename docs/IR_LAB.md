@@ -57,3 +57,30 @@ g++ -std=gnu++11 -DUNIT_TEST -I"$IR_SRC/src" -I"$IR_SRC/test" \
 python3 tools/generate_lab_extended.py "$IR_SRC"
 ./gradlew testLabUnitTest lintLab assembleLab
 ```
+
+## v0.3.0 — Busca automática / Automatic scan
+
+- Selecione um lote e toque **Iniciar / continuar busca automática**.
+  O aplicativo percorre somente Ligar/Alternar, mantendo os testes de Desligar
+  disponíveis manualmente. Testa a frequência original e 30, 33, 36, 38, 40
+  e 56 kHz sem duplicatas e somente dentro das faixas informadas pelo celular.
+  Frequências não informadas como suportadas não são enviadas.
+- Escolha 3, 5 (padrão) ou 8 segundos para observar **após** cada envio.
+  Mantenha o celular apontado ao receptor. Cada lote é iniciado separadamente.
+- Se o ar reagir, toque **Reagiu — parar**. A sequência e a frequência ficam
+  salvas como candidatas. Use **Repetir último sinal** para confirmar.
+  Um envio já iniciado não pode ser cortado; nenhuma etapa seguinte é agendada.
+- **Pausar busca** e sair da tela interrompem o avanço. A posição é salva e
+  só continua com um novo toque em Iniciar. **Reiniciar busca deste lote**
+  volta ao começo. Um erro de transmissão interrompe a busca sem pular a etapa.
+- **Copiar resultados** inclui candidatos com ID/frequência e os cinco envios
+  mais recentes, úteis se a reação ocorreu com atraso. Um candidato não é uma
+  compatibilidade confirmada. O telefone não recebe confirmação do ar.
+- These controls are also available in English. Automatic scanning tests
+  ON/toggle waveforms at the native carrier plus the six carriers above.
+  Only phone-reported carrier ranges are allowed. Observation time starts
+  after transmission; pause, reaction, backgrounding or failure stops scanning.
+  Resume uses a saved cursor and never starts automatically on app launch.
+  Results include exact candidate IDs/carriers and recent transmission history.
+- The catalog is unchanged: 150 manual trials; the scan varies their carrier
+  frequency, not their encoding. No original Hent waveform has been captured.
