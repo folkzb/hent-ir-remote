@@ -58,7 +58,7 @@ python3 tools/generate_lab_extended.py "$IR_SRC"
 ./gradlew testLabUnitTest lintLab assembleLab
 ```
 
-## v0.3.0 — Busca automática / Automatic scan
+## v0.3.1 — Busca automática / Automatic scan
 
 - Selecione um lote e toque **Iniciar / continuar busca automática**.
   O aplicativo percorre somente Ligar/Alternar, mantendo os testes de Desligar
