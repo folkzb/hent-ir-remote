@@ -95,6 +95,9 @@ public class LabActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("lab", MODE_PRIVATE);
+        for (String event : prefs.getString("recent", "").split("\n"))
+            if (!event.isEmpty()) recent.add(event);
+        while (recent.size() > 5) recent.remove(0);
 
         transport = createTransport();
 
@@ -410,9 +413,9 @@ public class LabActivity extends Activity {
     }
 
     private void result(String value) {
-        if (!sent || busy || scanning) return;
-        prefs.edit().putString(trials.get(index).id(), value)
-            .putString("result_" + trials.get(index).id() + "@" + activeHz, value).apply();
+        if (!sent || busy || scanning || lastIndex < 0) return;
+        prefs.edit().putString(trials.get(lastIndex).id(), value)
+            .putString("result_" + trials.get(lastIndex).id() + "@" + lastHz, value).apply();
         outcome.setText(resultLabel(value));
         sent = false;
         refresh();
